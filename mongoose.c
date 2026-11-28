@@ -121,7 +121,7 @@ static struct timespec at_ms(uint64_t ms)
 
 /* ---- state ---- */
 
-enum kind { K_CAN, K_ISO15765, K_KLINE };
+enum kind { K_CAN, K_ISO15765, K_KLINE, K_J1850 };
 
 struct rxmsg {
 	struct rxmsg *next;
@@ -527,6 +527,13 @@ static void inbound(struct chan *c, const uint8_t *b, size_t n)
 		push(c, st, ts, 0, d, edi, edi);
 		break;
 	}
+	case K_J1850:
+		/* DLL FUN_1002e190: queued as the device sent it, unless rx_status has a bit set and the
+		 * channel is not in sniff mode (its mask is all ones with DT_SNIFF_MODE, else zero). */
+		if (st && !(c->flags & DT_SNIFF_MODE))
+			return;
+		push(c, st, ts, 0, d, size, edi);
+		break;
 	}
 }
 
@@ -724,6 +731,8 @@ static const struct res {
 	{ SW_ISO15765_PS, 0x0100, 0x1801, 0x1701, 3 },
 	{ ISO9141, 0x070F, 0x0301, 0, 4 },
 	{ ISO14230, 0x070F, 0x0401, 0, 4 },
+	{ J1850VPW, 0x0200, 0x0101, 0, 2 },
+	{ J1850VPW_PS, 0x0200, 0x0101, 0, 2 },
 };
 
 static const struct res *res_find(uint32_t proto, uint32_t pins)
@@ -882,6 +891,10 @@ static int32_t msg_check(const struct chan *c, const PASSTHRU_MSG *m, int period
 			return fail(ERR_INVALID_MSG, "K-line DataSize %u out of range", n);
 		if ((c->proto == ISO14230 || c->proto == ISO14230_PS) && !kwp_ok(m, c->flags))
 			return fail(ERR_INVALID_MSG, "ISO14230 header length does not match DataSize %u", n);
+		return STATUS_NOERROR;
+	case K_J1850:
+		if (n < 1 || n > (periodic ? 12 : PASSTHRU_MSG_DATA_SIZE))
+			return fail(ERR_INVALID_MSG, "J1850VPW DataSize %u out of range", n);
 		return STATUS_NOERROR;
 	}
 	uint32_t id = (uint32_t)m->Data[0] << 24 | m->Data[1] << 16 | m->Data[2] << 8 | m->Data[3];
@@ -1084,6 +1097,14 @@ J2534_API int32_t PassThruConnect(uint32_t DeviceID, uint32_t ProtocolID, uint32
 	case ISO15765_PS:
 		tmpl.kind = K_ISO15765;
 		okflags = CAN_29BIT_ID | CAN_ID_BOTH | DT_SNIFF_MODE;
+		break;
+	case J1850VPW:
+	case J1850VPW_PS:
+		/* DLL FUN_1002d520 (strict mode): 10400 or 41600 (4x) only */
+		tmpl.kind = K_J1850;
+		okflags = DT_SNIFF_MODE;
+		if (BaudRate != 10400 && BaudRate != 41600)
+			return fail(ERR_INVALID_BAUDRATE, "J1850VPW baud %u, 10400 or 41600 (4x)", BaudRate);
 		break;
 	case ISO9141:
 	case ISO14230:
@@ -1583,6 +1604,8 @@ static uint32_t dev_param(const struct chan *c, uint32_t p)
 {
 	if (p == DATA_RATE)
 		return 0x04;
+	if (c->kind == K_J1850)
+		return 0;
 	if (c->kind == K_KLINE) {
 		int k9141 = c->proto == ISO9141 || c->proto == ISO9141_PS;
 		switch (p) {

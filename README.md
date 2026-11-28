@@ -71,6 +71,7 @@ MONGOOSE_PORT=/dev/ttyACM1 ./your-app
 | `SW_CAN_PS`, `SW_ISO15765_PS` | 1 | GM single-wire CAN, with `SW_CAN_HS` / `SW_CAN_NS` |
 | `ISO9141`, `ISO14230` | 7 / 15 (K / L) | `ISO9141_K_LINE_ONLY` drops the L line |
 | `ISO9141_PS`, `ISO14230_PS` | K on 3, 6, 7, 8, 9, 12 or 13 | L on 15 only together with K on 7 |
+| `J1850VPW`, `J1850VPW_PS` | 2 | GM Class 2, 10400 or 41600 (4x); received frames keep the CRC as extra data |
 
 `_PS` channels are unpinned until you `SET_CONFIG` the `J1962_PINS` parameter.
 
@@ -125,6 +126,8 @@ stderr.
 | `SET_CONFIG` `J1962_PINS` / `LOOPBACK`, ioctl `SW_CAN_HS` / `SW_CAN_NS` | 🧪 |
 | `PassThruIoctl`: `FIVE_BAUD_INIT`, `CLEAR_*`, `READ_PROG_VOLTAGE` | ⚠️ |
 | `PassThruSetProgrammingVoltage` | ⚠️ pin 15 short-to-ground only (see below) |
+| J1850VPW receive | ✅ 1x, frames from another VPW node arrive with their CRC at `ExtraDataIndex` |
+| J1850VPW transmit, 4x | ⚠️ nothing reaches pin 2 on the bench unit, see below |
 | `CAN_MIXED_FORMAT` | ⛔ honest `ERR_NOT_SUPPORTED` |
 
 Unimplemented calls return `ERR_NOT_SUPPORTED` rather than pretending to work.
@@ -140,7 +143,12 @@ Unimplemented calls return `ERR_NOT_SUPPORTED` rather than pretending to work.
 - **No programming voltage supply.** The GM II's only switchable pin resource
   is pin 15 short-to-ground (`SHORT_TO_GROUND` / `VOLTAGE_OFF`). Any other
   voltage returns `ERR_PIN_INVALID`.
-- **No J1850.**
+- **No J1850 PWM.** The GM II has no PWM resource. J1850 VPW is there (resource
+  0x0101 on pin 2, its own hardware unit), but on the bench unit only receive
+  works so far: a write gets device code 0x118 (iMsgTimeout), then 0x103, and
+  a second VPW node logging every edge on pin 2 saw the bus never move. The
+  driver sends what `monpa432.dll` sends (same open, pin and outbound frames),
+  so whether Drew's own stack transmits on this unit is the open question.
 - **Off-table CAN bit rates transmit but do not receive.** The Windows DLL
   whitelists 33.3k to 1M; this driver passes any rate through. At 615384
   (Trionic 5) the unit transmits and gets ACKed, but the firmware forwards no

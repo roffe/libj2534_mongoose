@@ -2,6 +2,8 @@
   "NAME": "MongoosePro GM II",
   "VENDOR": "Drew Technologies",
   "FUNCTION_LIB": "~/.passthru/libj2534_mongoose.so",
+  "J1850VPW": true,
+  "J1850VPW_PS": true,
   "CAN": true,
   "CAN_PS": true,
   "ISO15765": true,
