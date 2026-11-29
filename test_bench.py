@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Hardware check for libj2534_mongoose.so on a K-line bench (read-only KWP).
+"""Hardware check for the driver on a K-line bench (read-only KWP).
 
     make && python3 test_bench.py [target=0x41]
 
 Needs a Mongoose on a powered vehicle/bench with an ISO14230 module at
 `target` (Saab 9-5 DICE = 0x41). Exits non-zero on the first failure.
+On Windows it loads libj2534_mongoose.dll from this folder, or
+libj2534_mongoose64.dll under a 64-bit Python.
 """
 import ctypes as C
 import os
@@ -12,7 +14,11 @@ import sys
 import time
 
 TGT = int(sys.argv[1], 0) if len(sys.argv) > 1 else 0x41
-lib = C.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "libj2534_mongoose.so"))
+here = os.path.dirname(os.path.abspath(__file__))
+if os.name == "nt":
+    lib = C.WinDLL(os.path.join(here, "libj2534_mongoose64.dll" if C.sizeof(C.c_void_p) == 8 else "libj2534_mongoose.dll"))
+else:
+    lib = C.CDLL(os.path.join(here, "libj2534_mongoose.so"))
 
 
 class Msg(C.Structure):

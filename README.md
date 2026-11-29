@@ -1,18 +1,21 @@
 # libj2534_mongoose
 
-A native **Linux** [SAE J2534-1](https://en.wikipedia.org/wiki/SAE_J2534) v04.04
+A native **Linux** and **Windows** [SAE J2534-1](https://en.wikipedia.org/wiki/SAE_J2534) v04.04
 PassThru driver for the **Drew Technologies MongoosePro GM II**
 (`USB 18e1:0107`), written in plain C.
 
 The vendor ships a Windows-only driver (`monpa432.dll`) and has no Linux
-support. This is a clean-room reimplementation of its wire protocol that makes
-the cable work with J2534 applications on Linux. It has been verified talking
+support, and current Windows blocks the vendor's kernel driver as untrusted.
+This is a clean-room reimplementation of its wire protocol that makes the cable
+work with J2534 applications on Linux, and on Windows through Microsoft's own
+USB serial driver (see [Windows](#windows)). It has been verified talking
 KWP2000 over K-line to a Saab 9-5 body module (DICE) on a bench.
 
 - **No libusb, no kernel-driver juggling, no udev rule.** The Mongoose exposes
   a USB CDC-ACM interface that the in-tree `cdc_acm` driver binds automatically
   as `/dev/ttyACM*`. This driver just talks to that serial node.
-- **One C file, pthreads, nothing else.** Builds to a single `.so`.
+- **One C file, pthreads, nothing else.** Builds to a single `.so`, or a
+  single `.dll` with MinGW.
 - **The full J2534 API, not just CAN.** HS-CAN, MS-CAN, GM single-wire CAN,
   ISO15765, ISO9141 and ISO14230, including pin-switched (`_PS`) variants,
   device-side periodic messages and K-line init.
@@ -50,7 +53,8 @@ look them up. No files are installed system-wide and no root is needed.
 Point your J2534 application at the driver. Apps that scan
 `~/.passthru/*.json` find it automatically via the descriptor's `FUNCTION_LIB`.
 The `PassThru*` exports are plain cdecl with a 32-bit `unsigned long` ABI,
-matching every other Linux J2534 driver and the Windows originals.
+matching every other Linux J2534 driver. The Windows DLL exports them
+`__stdcall` with undecorated names, like every Windows J2534 DLL.
 
 `PassThruOpen` picks the device in this order:
 
@@ -61,6 +65,41 @@ matching every other Linux J2534 driver and the Windows originals.
 ```sh
 MONGOOSE_PORT=/dev/ttyACM1 ./your-app
 ```
+
+### Windows
+
+Windows blocks the vendor's kernel driver (`dtmonpro.sys`) as untrusted, so on
+a current Windows the cable has no working driver and shows up as an unknown
+device. Microsoft's own USB serial driver (`usbser.sys`) turns it into a COM
+port, and this DLL talks to that port.
+
+1. Install the serial driver once with [Zadig](https://zadig.akeo.ie): Options,
+   List All Devices, pick the device with USB ID `18E1 0107`, choose
+   **USB Serial (CDC)** (not WinUSB) and click Install Driver. It then shows
+   under Ports as `USB Serial Device (COMn)`. This replaces the vendor driver
+   on that PC.
+2. Build the installer (needs `i686-w64-mingw32-gcc` and NSIS):
+   ```sh
+   make dist/libj2534_mongoose-setup.exe
+   ```
+3. Run it on the Windows PC as administrator. It copies the 32-bit DLL to
+   `C:\Program Files (x86)\libj2534_mongoose\` and registers it as
+   "MongoosePro GM II (libj2534_mongoose)" under
+   `HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04`, so J2534 applications
+   list it next to any other PassThru driver. Uninstall it from Settings, Apps.
+   The installer is not code-signed, so SmartScreen warns the first time
+   (More info, Run anyway).
+
+`PassThruOpen` picks the port in this order: `pName` if it is `COMn`, then the
+`MONGOOSE_PORT` environment variable (`COM5`), then the COM port of the first
+connected `USB\VID_18E1&PID_0107` device. A port held by another program gives
+`ERR_DEVICE_IN_USE`.
+
+The installed DLL is 32-bit, like the vendor's, for 32-bit J2534 applications.
+`make windows` also builds `libj2534_mongoose64.dll` for 64-bit ones; the
+installer does not install or register that one. `test_bench.py` runs on
+Windows too, with the DLL next to it (the 64-bit one under a 64-bit Python).
+`test_fake.py` needs a pty and is Linux only.
 
 ### Supported protocols
 
@@ -129,6 +168,7 @@ stderr.
 | J1850VPW receive | ✅ 1x, frames from another VPW node arrive with their CRC at `ExtraDataIndex` |
 | J1850VPW transmit, 4x | ⚠️ nothing reaches pin 2 on the bench unit, see below |
 | `CAN_MIXED_FORMAT` | ⛔ honest `ERR_NOT_SUPPORTED` |
+| Windows DLL | ⚠️ builds, not run on Windows yet (wine can't emulate overlapped serial I/O on a pty, so there is no fake-device test for it) |
 
 Unimplemented calls return `ERR_NOT_SUPPORTED` rather than pretending to work.
 **CAN reports from real hardware are the most useful contribution right now.**
@@ -197,6 +237,7 @@ Details that took disassembly to settle:
 | `mongoose.json` | `~/.passthru` device descriptor |
 | `test_fake.py` | No-hardware test against a fake device on a pty |
 | `test_bench.py` | Hardware test on a K-line bench |
+| `win/libj2534_mongoose.nsi` | Windows installer (NSIS) |
 | `Makefile` | Build / install / clean |
 
 ## Contributing

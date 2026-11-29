@@ -1,5 +1,5 @@
 /*
- * Native Linux SAE J2534 driver for the DrewTech MongoosePro GM II.
+ * SAE J2534 driver for the DrewTech MongoosePro GM II, for Linux and Windows.
  *
  * Talks the device's serial wire protocol directly (USB CDC-ACM), as
  * reverse-engineered from the Windows driver monpa432.dll. re/0N-*.md in this
@@ -8,8 +8,9 @@
  * Protocols: CAN, CAN_PS, SW_CAN_PS, ISO15765, ISO15765_PS, SW_ISO15765_PS,
  * ISO9141, ISO9141_PS, ISO14230, ISO14230_PS.
  *
- * Device selection: PassThruOpen(pName) with pName a /dev path, else
- * $MONGOOSE_PORT, else the first /dev/serial/by-id entry naming Drew/Mongoose.
+ * Device selection: PassThruOpen(pName) with pName a /dev path (Windows: COMn),
+ * else $MONGOOSE_PORT, else the first /dev/serial/by-id entry naming
+ * Drew/Mongoose (Windows: the COM port of a present USB\VID_18E1&PID_0107).
  *
  * Frame:  [u16 len][u16 len^0x51E6] body[len]
  * Body:   [u16 dest][u16 src][u16 cmd][u16 seq][u16 min][u16 0][args...]
@@ -17,23 +18,31 @@
  *         replies have cmd|0x8000, echo seq, status u32 at body[12].
  */
 #define _GNU_SOURCE
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#include <setupapi.h>
+#define PLATFORM "Windows"
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+#define PLATFORM "Linux"
+#endif
 
 #include "j2534.h"
 
-#define DRIVER_VERSION "MongoosePro GM II Linux 1.0.0"
+#define DRIVER_VERSION "MongoosePro GM II " PLATFORM " 1.0.0"
 #define DEVICE_ID 1
 #define CHAN_BASE 0x10 /* ChannelIDs are CHAN_BASE + slot, never DEVICE_ID */
 #define NCHAN 8
@@ -116,7 +125,16 @@ static uint64_t now_ms(void)
 
 static struct timespec at_ms(uint64_t ms)
 {
+#ifdef _WIN32 /* winpthreads refuses CLOCK_MONOTONIC condvars: deadlines are wall clock */
+	struct timespec t;
+	uint64_t now = now_ms();
+	ms = ms > now ? ms - now : 0;
+	clock_gettime(CLOCK_REALTIME, &t);
+	uint64_t ns = t.tv_nsec + ms % 1000 * 1000000;
+	return (struct timespec){ .tv_sec = t.tv_sec + ms / 1000 + ns / 1000000000, .tv_nsec = ns % 1000000000 };
+#else
 	return (struct timespec){ .tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000 };
+#endif
 }
 
 /* ---- state ---- */
@@ -227,30 +245,158 @@ static int32_t fail(int32_t code, const char *fmt, ...)
 	return code;
 }
 
+/* ---- serial port ---- */
+
+static _Thread_local char port_why[80]; /* why the last port_write/port_read failed */
+
+#ifdef _WIN32
+static const char *win_err(void)
+{
+	static _Thread_local char b[80];
+	DWORD e = GetLastError();
+	char m[128] = "";
+	FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, m, sizeof m, NULL);
+	m[strcspn(m, "\r\n")] = 0;
+	snprintf(b, sizeof b, "%s (%lu)", m, e);
+	return b;
+}
+
+/* Overlapped, or Windows would queue every write behind the reader's pending read. */
+static int32_t port_open(const char *path, int *fd)
+{
+	char dev[64];
+	snprintf(dev, sizeof dev, "%s%s", strncmp(path, "\\\\", 2) ? "\\\\.\\" : "", path);
+	HANDLE h = CreateFileA(dev, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return GetLastError() == ERROR_ACCESS_DENIED ? fail(ERR_DEVICE_IN_USE, "%s is in use by another program", path)
+							      : fail(ERR_DEVICE_NOT_CONNECTED, "open %s: %s", path, win_err());
+	DCB d = { .DCBlength = sizeof d };
+	/* ReadFile returns as soon as bytes arrive, or with none after 100 ms: poll() + read() */
+	COMMTIMEOUTS to = { .ReadIntervalTimeout = MAXDWORD, .ReadTotalTimeoutMultiplier = MAXDWORD, .ReadTotalTimeoutConstant = 100 };
+	BOOL ok = GetCommState(h, &d);
+	if (ok) {
+		d.BaudRate = CBR_115200;
+		d.ByteSize = 8;
+		d.Parity = NOPARITY;
+		d.StopBits = ONESTOPBIT;
+		d.fBinary = 1;
+		d.fParity = d.fOutxCtsFlow = d.fOutxDsrFlow = d.fDsrSensitivity = d.fOutX = d.fInX = d.fNull = d.fAbortOnError = 0;
+		d.fDtrControl = DTR_CONTROL_ENABLE;
+		d.fRtsControl = RTS_CONTROL_ENABLE;
+		ok = SetCommState(h, &d) && SetCommTimeouts(h, &to);
+	}
+	if (!ok || (*fd = _open_osfhandle((intptr_t)h, 0)) < 0) {
+		int32_t rc = fail(ERR_FAILED, "configure %s: %s", path, win_err());
+		CloseHandle(h);
+		return rc;
+	}
+	PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR);
+	return STATUS_NOERROR;
+}
+
+static int port_write(const uint8_t *p, size_t n) /* g.wr held */
+{
+	static HANDLE ev;
+	HANDLE h = (HANDLE)_get_osfhandle(g.fd);
+	OVERLAPPED o = { .hEvent = ev ? ev : (ev = CreateEventA(NULL, TRUE, FALSE, NULL)) };
+	DWORD w = 0;
+	BOOL ok = WriteFile(h, p, n, &w, &o) || (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(h, &o, &w, TRUE));
+	if (ok && w == n)
+		return 0;
+	snprintf(port_why, sizeof port_why, "%s", ok ? "short write" : win_err());
+	return -1;
+}
+
+/* >0 bytes read, 0 nothing within 100 ms, -1 device gone. Reader thread only. */
+static ssize_t port_read(uint8_t *p, size_t n)
+{
+	static HANDLE ev;
+	HANDLE h = (HANDLE)_get_osfhandle(g.fd);
+	OVERLAPPED o = { .hEvent = ev ? ev : (ev = CreateEventA(NULL, TRUE, FALSE, NULL)) };
+	DWORD k = 0;
+	if (ReadFile(h, p, n, &k, &o) || (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(h, &o, &k, TRUE)))
+		return k;
+	snprintf(port_why, sizeof port_why, "read: %s", win_err());
+	return -1;
+}
+#else
+static int32_t port_open(const char *path, int *fd)
+{
+	*fd = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (*fd < 0)
+		return fail(ERR_DEVICE_NOT_CONNECTED, "open %s: %s", path, strerror(errno));
+	struct termios t;
+	if (tcgetattr(*fd, &t) == 0) {
+		cfmakeraw(&t);
+		cfsetspeed(&t, B115200);
+		t.c_cflag |= CLOCAL | CREAD;
+		t.c_cc[VMIN] = 1;
+		t.c_cc[VTIME] = 0;
+		tcsetattr(*fd, TCSANOW, &t);
+	}
+	tcflush(*fd, TCIOFLUSH);
+	return STATUS_NOERROR;
+}
+
+static int port_write(const uint8_t *p, size_t n) /* g.wr held */
+{
+	size_t off = 0;
+	while (off < n) {
+		ssize_t w = write(g.fd, p + off, n - off);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0) {
+			snprintf(port_why, sizeof port_why, "%s", strerror(errno));
+			return -1;
+		}
+		off += w;
+	}
+	return 0;
+}
+
+/* >0 bytes read, 0 nothing within 100 ms, -1 device gone. Reader thread only. */
+static ssize_t port_read(uint8_t *p, size_t n)
+{
+	struct pollfd pf = { .fd = g.fd, .events = POLLIN };
+	int r = poll(&pf, 1, 100);
+	if (r < 0 && errno == EINTR)
+		return 0;
+	if (r < 0 || pf.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+		snprintf(port_why, sizeof port_why, "poll: %s", r < 0 ? strerror(errno)
+			 : pf.revents & POLLHUP ? "hangup" : pf.revents & POLLNVAL ? "fd not open" : "error");
+		return -1;
+	}
+	if (!r)
+		return 0;
+	ssize_t k = read(g.fd, p, n);
+	if (k < 0 && (errno == EINTR || errno == EAGAIN))
+		return 0;
+	if (k <= 0) {
+		snprintf(port_why, sizeof port_why, "read: %s", k ? strerror(errno) : "EOF");
+		return -1;
+	}
+	return k;
+}
+#endif
+
 /* ---- transport ---- */
 
 static int send_frame(const uint8_t *body, size_t n)
 {
 	uint8_t stack[256], *buf = n + 4 <= sizeof stack ? stack : malloc(n + 4);
-	if (!buf)
+	if (!buf) {
+		snprintf(port_why, sizeof port_why, "out of memory");
 		return -1;
+	}
 	put16(buf, n);
 	put16(buf + 2, n ^ 0x51E6);
 	memcpy(buf + 4, body, n);
-	size_t off = 0;
 	pthread_mutex_lock(&g.wr);
-	while (off < n + 4) {
-		ssize_t w = write(g.fd, buf + off, n + 4 - off);
-		if (w < 0 && errno == EINTR)
-			continue;
-		if (w <= 0)
-			break;
-		off += w;
-	}
+	int rc = port_write(buf, n + 4);
 	pthread_mutex_unlock(&g.wr);
 	if (buf != stack)
 		free(buf);
-	return off == n + 4 ? 0 : -1;
+	return rc;
 }
 
 static void hdr(uint8_t *b, size_t n, uint16_t word, uint16_t cmd)
@@ -315,7 +461,7 @@ static int32_t xfer_raw(uint8_t *b, size_t n, uint8_t *r, size_t *rn, int ms)
 	pthread_mutex_unlock(&g.mu);
 
 	if (!sent)
-		return fail(ERR_DEVICE_NOT_CONNECTED, "write: %s", strerror(errno));
+		return fail(ERR_DEVICE_NOT_CONNECTED, "write: %s", port_why);
 	if (!got)
 		return fail(ERR_DEVICE_NOT_CONNECTED, "no reply to command 0x%04X", get16(b + 4));
 	*rn = w.len;
@@ -661,24 +807,13 @@ static void *rx_loop(void *arg)
 	size_t have = 0;
 	char why[80] = "";
 	while (g.running) {
-		struct pollfd p = { .fd = g.fd, .events = POLLIN };
-		int r = poll(&p, 1, 100);
-		if (r < 0 && errno == EINTR)
-			continue;
-		if (r < 0 || p.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-			snprintf(why, sizeof why, "poll: %s", r < 0 ? strerror(errno)
-				 : p.revents & POLLHUP ? "hangup" : p.revents & POLLNVAL ? "fd not open" : "error");
+		ssize_t k = port_read(buf + have, sizeof buf - have);
+		if (k < 0) {
+			snprintf(why, sizeof why, "%s", port_why);
 			break;
 		}
-		if (!r)
+		if (!k)
 			continue;
-		ssize_t k = read(g.fd, buf + have, sizeof buf - have);
-		if (k < 0 && (errno == EINTR || errno == EAGAIN))
-			continue;
-		if (k <= 0) {
-			snprintf(why, sizeof why, "read: %s", k ? strerror(errno) : "EOF");
-			break;
-		}
 		have += k;
 		size_t off = 0;
 		pthread_mutex_lock(&g.mu);
@@ -927,6 +1062,42 @@ static int has_flow(const struct chan *c, const PASSTHRU_MSG *m)
 
 /* ---- API ---- */
 
+#ifdef _WIN32
+#define NO_PORT "no Mongoose COM port; install the USB Serial (CDC) driver or set MONGOOSE_PORT"
+
+static const char *find_port(const char *name)
+{
+	static char port[32];
+	if (name && (!strncasecmp(name, "COM", 3) || !strncmp(name, "\\\\", 2)))
+		return name;
+	const char *env = getenv("MONGOOSE_PORT");
+	if (env && *env)
+		return env;
+	HDEVINFO set = SetupDiGetClassDevsA(NULL, "USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+	if (set == INVALID_HANDLE_VALUE)
+		return NULL;
+	const char *found = NULL;
+	SP_DEVINFO_DATA d = { .cbSize = sizeof d };
+	char id[200];
+	for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &d); i++) {
+		if (!SetupDiGetDeviceInstanceIdA(set, &d, id, sizeof id, NULL) || strncasecmp(id, "USB\\VID_18E1&PID_0107", 21))
+			continue;
+		HKEY k = SetupDiOpenDevRegKey(set, &d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+		if (k == INVALID_HANDLE_VALUE)
+			continue;
+		DWORD n = sizeof port - 1, type;
+		if (!RegQueryValueExA(k, "PortName", NULL, &type, (BYTE *)port, &n) && type == REG_SZ) {
+			port[n] = 0;
+			found = port;
+		}
+		RegCloseKey(k);
+	}
+	SetupDiDestroyDeviceInfoList(set);
+	return found;
+}
+#else
+#define NO_PORT "no Mongoose found; set MONGOOSE_PORT"
+
 static const char *find_port(const char *name)
 {
 	static char path[300];
@@ -947,6 +1118,7 @@ static const char *find_port(const char *name)
 	closedir(d);
 	return found;
 }
+#endif
 
 static void dev_shutdown(void) /* g.life held */
 {
@@ -1021,24 +1193,12 @@ J2534_API int32_t PassThruOpen(void *pName, uint32_t *pDeviceID)
 		goto out;
 	}
 	if (!port) {
-		rc = fail(ERR_DEVICE_NOT_CONNECTED, "no Mongoose found; set MONGOOSE_PORT");
+		rc = fail(ERR_DEVICE_NOT_CONNECTED, NO_PORT);
 		goto out;
 	}
-	int fd = open(port, O_RDWR | O_NOCTTY | O_CLOEXEC);
-	if (fd < 0) {
-		rc = fail(ERR_DEVICE_NOT_CONNECTED, "open %s: %s", port, strerror(errno));
+	int fd;
+	if ((rc = port_open(port, &fd)))
 		goto out;
-	}
-	struct termios t;
-	if (tcgetattr(fd, &t) == 0) {
-		cfmakeraw(&t);
-		cfsetspeed(&t, B115200);
-		t.c_cflag |= CLOCAL | CREAD;
-		t.c_cc[VMIN] = 1;
-		t.c_cc[VTIME] = 0;
-		tcsetattr(fd, TCSANOW, &t);
-	}
-	tcflush(fd, TCIOFLUSH);
 	pthread_mutex_lock(&g.mu);
 	g.fd = fd;
 	g.running = 1;
@@ -1292,7 +1452,7 @@ J2534_API int32_t PassThruWriteMsgs(uint32_t ChannelID, PASSTHRU_MSG *pMsg, uint
 			pthread_mutex_lock(&g.mu);
 			free(b);
 			if (err) {
-				rc = fail(ERR_DEVICE_NOT_CONNECTED, "write: %s", strerror(errno));
+				rc = fail(ERR_DEVICE_NOT_CONNECTED, "write: %s", port_why);
 				goto out;
 			}
 		}

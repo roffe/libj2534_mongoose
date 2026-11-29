@@ -1,10 +1,11 @@
 /*
- * SAE J2534-1 v04.04 (+ the J2534-2 bits the MongoosePro GM II uses) for
- * Linux/macOS drivers.
+ * SAE J2534-1 v04.04 (+ the J2534-2 bits the MongoosePro GM II uses).
  *
  * ABI: every J2534 "unsigned long" is 32 bits, as on Windows and as the
  * ~/.passthru/<name>.json driver convention expects (goj2534, Macchina M2,
  * OpenVehicleDiag). A host built against 64-bit longs needs a shim.
+ * On Windows the exports are __stdcall, linked with --kill-at so the names
+ * carry no @N suffix.
  */
 #ifndef J2534_H
 #define J2534_H
@@ -186,7 +187,11 @@ typedef struct {
 #define SW_CAN_SPEEDCHANGE_ENABLE 0x8011
 #define SW_CAN_RES_SWITCH 0x8012
 
+#ifdef _WIN32
+#define J2534_API __declspec(dllexport) __stdcall
+#else
 #define J2534_API __attribute__((visibility("default")))
+#endif
 
 J2534_API int32_t PassThruOpen(void *pName, uint32_t *pDeviceID);
 J2534_API int32_t PassThruClose(uint32_t DeviceID);
