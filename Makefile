@@ -19,6 +19,10 @@ dist/libj2534_mongoose-setup.exe: libj2534_mongoose.dll libj2534_mongoose64.dll 
 	mkdir -p dist
 	makensis -V2 -DVERSION=$(shell git describe --tags --always --dirty) win/libj2534_mongoose.nsi
 
+dist/mongoose-probe.exe: win/probe.c j2534.h
+	mkdir -p dist
+	$(WINCC) -O2 -Wall -Wextra -static -s -o $@ win/probe.c -lsetupapi
+
 install: libj2534_mongoose.so
 	install -Dm755 libj2534_mongoose.so ~/.passthru/libj2534_mongoose.so
 	install -Dm644 mongoose.json ~/.passthru/mongoose.json

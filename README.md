@@ -97,6 +97,11 @@ port, and this DLL talks to that port.
 connected `USB\VID_18E1&PID_0107` device. A port held by another program gives
 `ERR_DEVICE_IN_USE`.
 
+If it doesn't find the cable, `make dist/mongoose-probe.exe` builds a probe
+to run on that PC: it prints every USB device with VID 18E1 and its COM port as
+the DLL's lookup sees them, then the result and error text of `PassThruOpen`
+through the installed DLL.
+
 `make windows` builds just the two DLLs. `test_bench.py` runs on Windows too,
 with the DLL next to it (the 64-bit one under a 64-bit Python). `test_fake.py`
 needs a pty and is Linux only.
@@ -238,6 +243,7 @@ Details that took disassembly to settle:
 | `test_fake.py` | No-hardware test against a fake device on a pty |
 | `test_bench.py` | Hardware test on a K-line bench |
 | `win/libj2534_mongoose.nsi` | Windows installer (NSIS) |
+| `win/probe.c` | Windows diagnostic: port lookup and `PassThruOpen` result |
 | `Makefile` | Build / install / clean |
 
 ## Contributing
