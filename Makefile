@@ -15,7 +15,7 @@ libj2534_mongoose.dll: mongoose.c j2534.h
 libj2534_mongoose64.dll: mongoose.c j2534.h
 	$(WIN64CC) -o $@ mongoose.c $(WINFLAGS)
 
-dist/libj2534_mongoose-setup.exe: libj2534_mongoose.dll win/libj2534_mongoose.nsi
+dist/libj2534_mongoose-setup.exe: libj2534_mongoose.dll libj2534_mongoose64.dll win/libj2534_mongoose.nsi
 	mkdir -p dist
 	makensis -V2 -DVERSION=$(shell git describe --tags --always --dirty) win/libj2534_mongoose.nsi
 

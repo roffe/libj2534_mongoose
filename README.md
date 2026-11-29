@@ -78,28 +78,28 @@ port, and this DLL talks to that port.
    **USB Serial (CDC)** (not WinUSB) and click Install Driver. It then shows
    under Ports as `USB Serial Device (COMn)`. This replaces the vendor driver
    on that PC.
-2. Build the installer (needs `i686-w64-mingw32-gcc` and NSIS):
+2. Build the installer (needs `i686-w64-mingw32-gcc`, `x86_64-w64-mingw32-gcc`
+   and NSIS):
    ```sh
    make dist/libj2534_mongoose-setup.exe
    ```
-3. Run it on the Windows PC as administrator. It copies the 32-bit DLL to
-   `C:\Program Files (x86)\libj2534_mongoose\` and registers it as
-   "MongoosePro GM II (libj2534_mongoose)" under
-   `HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04`, so J2534 applications
-   list it next to any other PassThru driver. Uninstall it from Settings, Apps.
-   The installer is not code-signed, so SmartScreen warns the first time
-   (More info, Run anyway).
+3. Run it on the Windows PC as administrator and pick the 32-bit driver, the
+   64-bit driver or both (both by default; a silent `/S` install gets both).
+   The DLLs go to `C:\Program Files\libj2534_mongoose\`, and each is registered
+   as "MongoosePro GM II (libj2534_mongoose)" under
+   `HKLM\SOFTWARE\PassThruSupport.04.04` in its own registry view, so 32-bit
+   applications (which read `WOW6432Node`) get the 32-bit DLL and 64-bit ones
+   the 64-bit DLL. Uninstall it from Settings, Apps. The installer is not
+   code-signed, so SmartScreen warns the first time (More info, Run anyway).
 
 `PassThruOpen` picks the port in this order: `pName` if it is `COMn`, then the
 `MONGOOSE_PORT` environment variable (`COM5`), then the COM port of the first
 connected `USB\VID_18E1&PID_0107` device. A port held by another program gives
 `ERR_DEVICE_IN_USE`.
 
-The installed DLL is 32-bit, like the vendor's, for 32-bit J2534 applications.
-`make windows` also builds `libj2534_mongoose64.dll` for 64-bit ones; the
-installer does not install or register that one. `test_bench.py` runs on
-Windows too, with the DLL next to it (the 64-bit one under a 64-bit Python).
-`test_fake.py` needs a pty and is Linux only.
+`make windows` builds just the two DLLs. `test_bench.py` runs on Windows too,
+with the DLL next to it (the 64-bit one under a 64-bit Python). `test_fake.py`
+needs a pty and is Linux only.
 
 ### Supported protocols
 
